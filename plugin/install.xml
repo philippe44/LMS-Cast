@@ -1,16 +1,16 @@
 <?xml version='1.0' standalone='yes'?>
 <extensions>
-  <name>PLUGIN_CASTBRIDGE</name>
-  <optionsURL>plugins/CastBridge/settings/basic.html</optionsURL>
-  <email>philippe_44@outlook.com</email>
-  <version>3.5.5</version>
-  <module>Plugins::CastBridge::Plugin</module>
   <defaultState>enabled</defaultState>
+  <creator>Philippe</creator>
+  <email>philippe_44@outlook.com</email>
+  <version>3.5.6</version>
+  <optionsURL>plugins/CastBridge/settings/basic.html</optionsURL>
+  <module>Plugins::CastBridge::Plugin</module>
   <targetApplication>
+    <maxVersion>*</maxVersion>
     <minVersion>8.0</minVersion>
     <id>SlimServer</id>
-    <maxVersion>*</maxVersion>
   </targetApplication>
-  <creator>Philippe</creator>
   <description>PLUGIN_CASTBRIDGE_DESC</description>
+  <name>PLUGIN_CASTBRIDGE</name>
 </extensions>

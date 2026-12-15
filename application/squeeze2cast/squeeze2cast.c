@@ -1035,7 +1035,8 @@ static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group,
 		}
 	}
 
-	LOG_INFO("[%p]: adding renderer (%s) mac:%hX-%X caps:%x" , Device, Device->FriendlyName, *(uint16_t*)Device->sq_config.mac, *(uint32_t*)(Device->sq_config.mac + 2), Caps);
+	const uint8_t* m = Device->sq_config.mac;
+	LOG_INFO("[%p]: adding renderer (%s) mac:%02X:%02X:%02X:%02X:%02X:%02X caps:%x", Device, Device->FriendlyName, m[0], m[1], m[2], m[3], m[4], m[5], Caps);
 	Device->CastCtx = CreateCastDevice(Device, Device->Group, Caps, Device->Config.StopReceiver, ip, port, Device->Config.MediaVolume);
 	pthread_create(&Device->Thread, NULL, &MRThread, Device);
 
