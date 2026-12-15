@@ -260,7 +260,7 @@ static char license[] =
 /*----------------------------------------------------------------------------*/
 static void	RemoveCastDevice(struct sMR *Device);
 static void *MRThread(void *args);
-static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool Group, uint32_t Caps, struct in_addr ip, uint16_t port);
+static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool Group, uint32_t Caps, struct in_addr host, struct in_addr ip, uint16_t port);
 static void DeltaOptions(char* ref, char* src);
 static void CheckCodecs(char* codecs, char** MimeCaps);
 
@@ -698,9 +698,9 @@ static void UpdateDevices() {
 		struct sMR* Device = Device = glMRDevices + i;
 		if (Device->Running && Device->Config.RemoveTimeout >= 0 // active entry, but not a device which never expires
 			&& !CastIsConnected(Device->CastCtx)
-			&& Device->Expired && now > Device->Expired + Device->Config.RemoveTimeout * 1000) {
+			&& Device->Expired && ((Device->Group && !Device->Config.RemoveTimeout)	|| now > Device->Expired + Device->Config.RemoveTimeout * 1000)) {
 			struct in_addr addr = CastGetAddr(glMRDevices[i].CastCtx);
-			if (!ping_host(addr, 100)) {
+			if (Device->Group || !ping_host(addr, 100)) {
 				LOG_INFO("[%p]: removing renderer (%s) on timeout", Device, Device->FriendlyName);
 				sq_delete_device(Device->SqueezeHandle);
 				RemoveCastDevice(Device);
@@ -761,32 +761,53 @@ static bool mDNSsearchCallback(mdnssd_service_t *slist, void *cookie, bool *stop
 		uint32_t Caps = 0;
 
 		// is the mDNS record usable announce made by other CC on behalf
-		if ((UDN = GetmDNSAttribute(s->attr, s->attr_count, "id")) == NULL || (s->host.s_addr != s->addr.s_addr && isMember(s->host))) continue;
+		if (!(UDN = GetmDNSAttribute(s->attr, s->attr_count, "id"))) continue;
 
-		// is that service already in our device list?
-		if ((Device = SearchUDN(UDN)) != NULL) {
+		Device = SearchUDN(UDN);
+
+		// A group candidate can retract even if its advertised address differs from its host.
+		if (s->host.s_addr != s->addr.s_addr && isMember(s->host) && !(s->expired && Device && Device->Group)) {
+			free(UDN);
+			continue;
+		}
+
+		if (Device) {
 			LOG_DEBUG("[%p]: mDNS service update for existing device (%s)", Device, Device->FriendlyName);
-			Device->Expired = 0;
-			// a device to be removed
-			if (s->expired) {
-				bool Remove = true;
-				// groups need to find if the removed service is the master
-				if (Device->Group) {
-					// there are some other master candidates
-					if (Device->GroupMaster->Next) {
-						Remove = false;
-						// changing the master, so need to update cast params
-						if (Device->GroupMaster->Host.s_addr == s->host.s_addr) {
-							free(list_pop((cross_list_t**) &Device->GroupMaster));
-							UpdateCastDevice(Device->CastCtx, Device->GroupMaster->Host, Device->GroupMaster->Port);
-						} else {
-							struct sGroupMember *Member = Device->GroupMaster;
-							while (Member && (Member->Host.s_addr != s->host.s_addr)) Member = Member->Next;
-							if (Member) free(list_remove((cross_list_t*) Member, (cross_list_t**) &Device->GroupMaster));
-						}
+
+			if (Device->Group) {
+				struct sGroupMember* Member = Device->GroupMaster;
+
+				// Identify a candidate by its advertiser even when its Cast endpoint changes.
+				while (Member && Member->Host.s_addr != s->host.s_addr) Member = Member->Next;
+				if (Member) list_remove((cross_list_t*)Member, (cross_list_t**)&Device->GroupMaster);
+
+				if (s->expired) {
+					free(Member);
+				} else {
+					if (!Member) Member = calloc(1, sizeof(*Member));
+					if (!Member) {
+						free(UDN);
+						continue;
 					}
+					Member->Host = s->host;
+					Member->Addr = s->addr;
+					Member->Port = s->port;
+					list_push((cross_list_t*)Member, (cross_list_t**)&Device->GroupMaster);
 				}
-				if (Remove) {
+
+				// Let UpdateDevices handle an empty list after the entire mDNS batch.
+				struct sGroupMember* Master = Device->GroupMaster;
+				if (Master) {
+					Device->Expired = 0;
+					LOG_INFO("[%p]: group %s, master %s:%hu", Device, Device->FriendlyName, inet_ntoa(Master->Addr), Master->Port);
+					UpdateCastDevice(Device->CastCtx, Master->Addr, Master->Port);
+				} else if (!Device->Expired) {
+					LOG_INFO("[%p]: group %s has no master", Device, Device->FriendlyName);
+					Device->Expired = now | 0x01;
+				}
+			} else {
+				Device->Expired = 0;
+				if (s->expired) {
 					if (!Device->Config.RemoveTimeout && !CastIsConnected(Device->CastCtx) && !ping_host(s->addr, 100)) {
 						// if currently connected, removal is delayed until the connection terminates (unless subsequently re-detected by mdns)
 						LOG_INFO("[%p]: removing renderer (%s)", Device, Device->FriendlyName);
@@ -797,19 +818,13 @@ static bool mDNSsearchCallback(mdnssd_service_t *slist, void *cookie, bool *stop
 						Device->Expired = now | 0x01;
 					}
 				}
+			}
+
 			// device update - when playing ChromeCast update their TXT records
-			} else {
-				char *Name = GetmDNSAttribute(s->attr, s->attr_count, "fn");
+			if (!s->expired) {
+				char* Name = GetmDNSAttribute(s->attr, s->attr_count, "fn");
 
-				// new master in election, update and put it in the queue
-				if (Device->Group && Device->GroupMaster->Host.s_addr != s->addr.s_addr) {
-					struct sGroupMember *Member = calloc(1, sizeof(struct sGroupMember));
-					Member->Host = s->host;
-					Member->Port = s->port;
-					list_push((cross_list_t*) Member, (cross_list_t**) &Device->GroupMaster);
-				}
-
-				if (UpdateCastDevice(Device->CastCtx, s->addr, s->port)) {
+				if (!Device->Group && UpdateCastDevice(Device->CastCtx, s->addr, s->port)) {
 					LOG_INFO("[%p]: refreshing renderer (%s)", Device, Device->FriendlyName);
 				}
 
@@ -863,10 +878,16 @@ static bool mDNSsearchCallback(mdnssd_service_t *slist, void *cookie, bool *stop
 		else Group = true;
 		NFREE(Model);
 
+		// A late goodbye can still carry a valid address and port.
+		if (Group && s->expired) {
+			free(UDN);
+			continue;
+		}
+
 		Name = GetmDNSAttribute(s->attr, s->attr_count, "fn");
 		if (!Name) Name = strdup(s->hostname);
 
-		if (AddCastDevice(Device, Name, UDN, Group, Caps, s->addr, s->port) && !glDiscovery) {
+		if (AddCastDevice(Device, Name, UDN, Group, Caps, s->host, s->addr, s->port) && !glDiscovery) {
 			// create a new slimdevice
 			Device->SqueezeHandle = sq_reserve_device(Device, Device->on, glMimeCaps, &sq_callback);
 			if (!*(Device->sq_config.name)) strcpy(Device->sq_config.name, Device->FriendlyName);
@@ -946,7 +967,7 @@ static void *MainThread(void *args)
 }
 
 /*----------------------------------------------------------------------------*/
-static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group, uint32_t Caps, struct in_addr ip, uint16_t port) {
+static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group, uint32_t Caps, struct in_addr host, struct in_addr ip, uint16_t port) {
 	// read parameters from default then config file
 	memcpy(&Device->Config, &glMRConfig, sizeof(tMRConfig));
 	memcpy(&Device->sq_config, &glDeviceParam, sizeof(sq_dev_param_t));
@@ -974,7 +995,8 @@ static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group,
 
 	if (group) {
 		Device->GroupMaster	= calloc(1, sizeof(struct sGroupMember));
-		Device->GroupMaster->Host = ip;
+		Device->GroupMaster->Addr = ip;
+		Device->GroupMaster->Host = host;
 		Device->GroupMaster->Port = port;
 	} else Device->GroupMaster = NULL;
 
@@ -996,7 +1018,8 @@ static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group,
 	if (!memcmp(Device->sq_config.mac, "\0\0\0\0\0\0", 6)) {
 		uint32_t mac_size = 6;
 		if (group || SendARP(ip.s_addr, INADDR_ANY, Device->sq_config.mac, &mac_size)) {
-			*(uint32_t*)(Device->sq_config.mac + 2) = hash32(Device->UDN);
+			uint32_t hash = hash32(Device->UDN);
+			memcpy(Device->sq_config.mac + 2, &hash, sizeof(hash));
 			LOG_INFO("[%p]: creating MAC", Device);
 		}
 		memset(Device->sq_config.mac, 0xcc, 2);
@@ -1006,7 +1029,8 @@ static bool AddCastDevice(struct sMR *Device, char *Name, char *UDN, bool group,
 	for (int i = 0; i < MAX_RENDERERS; i++) {
 		if (glMRDevices[i].Running && Device != glMRDevices + i && !memcmp(glMRDevices[i].sq_config.mac, Device->sq_config.mac, 6)) {
 			memset(Device->sq_config.mac, 0xcc, 2);
-			*(uint32_t*)(Device->sq_config.mac + 2) = hash32(Device->UDN);
+			uint32_t hash = hash32(Device->UDN);
+			memcpy(Device->sq_config.mac + 2, &hash, sizeof(hash));
 			LOG_INFO("[%p]: duplicated mac ... updating", Device);
 		}
 	}

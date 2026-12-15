@@ -71,8 +71,8 @@ struct sMR {
 	bool			Group;
 	struct sGroupMember {
 		struct sGroupMember	*Next;
-		struct in_addr		Host;
-		uint16_t				Port;
+		struct in_addr		Host, Addr;
+		uint16_t			Port;
    } *GroupMaster;
 };
 
